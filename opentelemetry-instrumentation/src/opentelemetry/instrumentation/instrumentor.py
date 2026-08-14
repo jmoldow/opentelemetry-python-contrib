@@ -10,7 +10,9 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from logging import getLogger
-from typing import Any, Collection
+from typing import Any, Collection, TypeVar, Generic, overload
+
+import wrapt
 
 from opentelemetry.instrumentation._semconv import (
     _OpenTelemetrySemanticConventionStability,
@@ -24,7 +26,44 @@ from opentelemetry.instrumentation.dependencies import (
 _LOG = getLogger(__name__)
 
 
-class BaseInstrumentor(ABC):
+class is_instrumented_by_opentelemetry_property:
+    def __init__(self, method) -> None:
+        self._unbound_method = method
+
+    @overload
+    def __get__(self, instance: AbstractBaseInstrumentor) -> bool: ...
+
+    @overload
+    def __get__(self, instance: None, owner: type[BaseInstrumentor]) -> bool: ...
+
+    @overload
+    def __get__(
+        self, instance: None, owner: type[AbstractBaseInstrumentor]
+    ) -> is_instrumented_by_opentelemetry_property: ...
+
+    @overload
+    def __get__(
+        self, instance: AbstractBaseInstrumentor, owner: type[AbstractBaseInstrumentor]
+    ) -> bool: ...
+
+    def __get__(
+        self,
+        instance: AbstractBaseInstrumentor | None,
+        owner: type[AbstractBaseInstrumentor] | type[BaseInstrumentor] | None,
+    ) -> bool | is_instrumented_by_opentelemetry_property:
+        if instance is None:
+            if owner is not None and issubclass(owner, BaseInstrumentor):
+                instance = owner._instance
+            else:
+                return self
+
+        if instance is not None:
+            return self._unbound_method.__get__(instance, owner)()
+        else:
+            return False
+
+
+class AbstractBaseInstrumentor(ABC):
     """An ABC for instrumentors.
 
     Child classes of this ABC should instrument specific third
@@ -37,16 +76,9 @@ class BaseInstrumentor(ABC):
     needed to provide practical instrumentation to the end user.
     """
 
-    _instance = None
-    _is_instrumented_by_opentelemetry = False
+    _is_instrumented_by_opentelemetry: bool = False
 
-    def __new__(cls, *args, **kwargs):
-        if cls._instance is None:
-            cls._instance = object.__new__(cls)
-
-        return cls._instance
-
-    @property
+    @is_instrumented_by_opentelemetry_property
     def is_instrumented_by_opentelemetry(self):
         return self._is_instrumented_by_opentelemetry
 
@@ -75,6 +107,7 @@ class BaseInstrumentor(ABC):
 
     def _check_dependency_conflicts(self) -> DependencyConflict | None:
         dependencies = self.instrumentation_dependencies()
+
         return get_dependency_conflicts(dependencies)
 
     def instrument(self, **kwargs: Any):
@@ -88,33 +121,37 @@ class BaseInstrumentor(ABC):
         ``opentelemetry-instrument`` command does.
         """
 
-        if self._is_instrumented_by_opentelemetry:
+        if self._is_instrumented_by_opentelemetry or (
+            isinstance(self, BaseInstrumentor) and self._instance is not self
+        ):
             _LOG.warning("Attempting to instrument while already instrumented")
+
             return None
 
         # check if instrumentor has any missing or conflicting dependencies
         skip_dep_check = kwargs.pop("skip_dep_check", False)
-        raise_exception_on_conflict = kwargs.pop(
-            "raise_exception_on_conflict", False
-        )
+        raise_exception_on_conflict = kwargs.pop("raise_exception_on_conflict", False)
+
         if not skip_dep_check:
             conflict = self._check_dependency_conflicts()
+
             if conflict:
                 # auto-instrumentation path: don't log conflict as error, instead
                 # let _load_instrumentors handle the exception
+
                 if raise_exception_on_conflict:
                     raise DependencyConflictError(conflict)
                 # manual instrumentation path: log the conflict as error
                 _LOG.error(conflict)
+
                 return None
 
         # initialize semantic conventions opt-in if needed
         _OpenTelemetrySemanticConventionStability._initialize()
 
-        result = self._instrument(  # pylint: disable=assignment-from-no-return
-            **kwargs
-        )
+        result = self._instrument(**kwargs)  # pylint: disable=assignment-from-no-return
         self._is_instrumented_by_opentelemetry = True
+
         return result
 
     def uninstrument(self, **kwargs: Any):
@@ -127,11 +164,66 @@ class BaseInstrumentor(ABC):
         if self._is_instrumented_by_opentelemetry:
             result = self._uninstrument(**kwargs)
             self._is_instrumented_by_opentelemetry = False
+
             return result
+        elif isinstance(self, BaseInstrumentor) and self._instance.is_instrumented_by_opentelemetry:
+            result = self._instance.uninstrument(**kwargs)
 
         _LOG.warning("Attempting to uninstrument while already uninstrumented")
 
         return None
 
 
-__all__ = ["BaseInstrumentor"]
+_Instrumentor = TypeVar("_Instrumentor", bound=AbstractBaseInstrumentor)
+
+
+class _ProxyInstrumentor(AbstractBaseInstrumentor, Generic[_Instrumentor]):
+    __wrapped__: _Instrumentor
+
+    def __init__(self, wrapped: _Instrumentor) -> None:
+        super().__init__()
+        self.__wrapped__ = wrapped
+
+    def instrumentation_dependencies(self) -> Collection[str]:
+        return self.__wrapped__.instrumentation_dependencies()
+
+    def _instrument(self, **kwargs: Any):
+        return self.__wrapped__._instrument(**kwargs)
+
+    @abstractmethod
+    def _uninstrument(self, **kwargs: Any):
+        return self.__wrapped__._uninstrument(**kwargs)
+
+
+class BaseInstrumentor(AbstractBaseInstrumentor):
+    """An ABC for instrumentors.
+
+    Child classes of this ABC should instrument specific third
+    party libraries or frameworks either by using the
+    ``opentelemetry-instrument`` command or by calling their methods
+    directly.
+
+    Since every third party library or framework is different and has different
+    instrumentation needs, more methods can be added to the child classes as
+    needed to provide practical instrumentation to the end user.
+    """
+
+    _instance = None
+    # is_instrumented_by_opentelemetry = _class_is_instrumented_by_opentelemetry()
+
+    def __new__(cls, *args, **kwargs):
+        if cls._instance is None:
+            instance = object.__new__(cls)
+            cls._instance = wrapt.ObjectProxy(instance)
+
+            return instance  # trigger __init__
+
+        if args or kwargs:
+            return object.__new__(
+                cls
+            )  # trigger __init__, but it will be a different instance from cls._instance
+
+        return cls._instance  # do not trigger __init__ again
+
+
+__all__ = ["AbstractBaseInstrumentor", "BaseInstrumentor"]
